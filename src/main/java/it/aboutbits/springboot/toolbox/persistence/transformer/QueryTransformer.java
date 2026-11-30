@@ -7,6 +7,8 @@ import org.hibernate.query.NativeQuery;
 import org.hibernate.query.Query;
 import org.hibernate.query.spi.QueryImplementor;
 import org.hibernate.query.spi.QueryParameterBinding;
+import org.hibernate.query.spi.SqmQuery;
+import org.hibernate.query.sqm.SqmQuerySource;
 import org.hibernate.type.BindableType;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -24,8 +26,6 @@ import java.util.function.LongSupplier;
 
 @NullMarked
 public final class QueryTransformer<T> {
-    private static final String CRITERIA_QUERY_STRING = "<criteria>";
-
     private final EntityManager entityManager;
     private final TupleTransformer<T> tupleTransformer;
     private @Nullable Query<?> unwrappedQuery = null;
@@ -114,15 +114,15 @@ public final class QueryTransformer<T> {
         return PageableExecutionUtils.getPage(content, Pageable.ofSize(pageSize).withPage(pageNumber), count);
     }
 
-    // Reads the query string and the bound parameters at once, because the query is closed after the content call. The count query is created only when the count is needed. It runs on its own EntityManager, which is closed after the count: before Spring Framework 7.0.11, the shared EntityManager of Spring does not close the EntityManager of a query after getResultCount(), and the connection then stays open. Hibernate derives the count query from the parsed query, so subqueries, aliases and the order by do not matter, and it counts the groups of a "group by" and the rows of a "select distinct". Each named or positional binding is copied with its bind type and its temporal precision. For this, the code uses types of Hibernate that are @Incubating: QueryImplementor, QueryParameterBindings and QueryParameterBinding. It uses no class from a .internal package.
+    // Reads the query string and the bound parameters at once, because the query is closed after the content call. The count query is created only when the count is needed. It runs on its own EntityManager, which is closed after the count: before Spring Framework 7.0.11, the shared EntityManager of Spring does not close the EntityManager of a query after getResultCount(), and the connection then stays open. Hibernate derives the count query from the parsed query, so subqueries, aliases and the order by do not matter, and it counts the groups of a "group by" and the rows of a "select distinct". Each named or positional binding is copied with its bind type and its temporal precision. For this, the code uses types of Hibernate that are @Incubating: QueryImplementor, QueryParameterBindings and QueryParameterBinding. SqmQuery is SPI, and the SQM statement and SqmQuerySource belong to the incubating package org.hibernate.query.sqm. The code only reads the source from the SQM statement. It uses no class from a .internal package.
     private LongSupplier countOnCopy(Query<?> query) {
-        var queryString = query.getQueryString();
-        // The Javadoc of getQueryString() names null for a criteria query, Hibernate returns the marker.
-        if (queryString == null || CRITERIA_QUERY_STRING.equals(queryString)) {
+        // Only an HQL query has a query string that can create a second query. For a criteria query, getQueryString() returns a placeholder that is not a contract, so the source of the parsed statement decides.
+        if (query.unwrap(SqmQuery.class).getSqmStatement().getQuerySource() != SqmQuerySource.HQL) {
             throw new IllegalStateException(
                     "A criteria query can be paged in a transaction only. Add a transaction or use an HQL query."
             );
         }
+        var queryString = query.getQueryString();
 
         // The values are copied here, because the bindings of the original query belong to a query that is closed later.
         var bindings = new ArrayList<Binding>();
