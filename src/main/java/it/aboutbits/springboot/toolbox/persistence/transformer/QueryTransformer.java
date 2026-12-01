@@ -36,7 +36,8 @@ public final class QueryTransformer<T> {
         this.tupleTransformer = new TupleTransformer<>(outputClass);
     }
 
-    /// Pass the `EntityManager` that created the query, because [#asPage(int, int)] can run the count query on a new `EntityManager` of the same factory.
+    /// Pass the `EntityManager` that created the query, because [#asPage(int, int)] can run the count query on a new
+    /// `EntityManager` of the same factory.
     public static <T> QueryTransformer<T> of(EntityManager entityManager, Class<T> outputClass) {
         return new QueryTransformer<>(entityManager, outputClass);
     }
@@ -53,7 +54,8 @@ public final class QueryTransformer<T> {
         return asPage(pageable.getPageNumber(), pageable.getPageSize());
     }
 
-    /// Outside a transaction, the count query runs on a new `EntityManager` from the factory of the `EntityManager` given to [#of(EntityManager, Class)], so it must be the `EntityManager` that created the query.
+    /// Outside a transaction, the count query runs on a new `EntityManager` from the factory of the `EntityManager`
+    /// given to [#of(EntityManager, Class)], so it must be the `EntityManager` that created the query.
     public Page<T> asPage(int pageNumber, int pageSize) {
         return isNative ? asPageNativeQuery(pageNumber, pageSize) : asPageQuery(pageNumber, pageSize);
     }
@@ -103,7 +105,10 @@ public final class QueryTransformer<T> {
             throw new IllegalStateException("Query not set!");
         }
 
-        // Outside a transaction, the shared EntityManager of Spring closes the EntityManager of a query after its first terminating call, so one query cannot give the content and the count. Spring Data JPA has the same rule for a paged repository query: inside a transaction it counts on the same query, outside it counts on a second query.
+        // Outside a transaction, the shared EntityManager of Spring closes the EntityManager of a query after its first
+        // terminating call, so one query cannot give the content and the count. Spring Data JPA has the same rule for a
+        // paged repository query: inside a transaction it counts on the same query, outside it counts on a second
+        // query.
         LongSupplier count = TransactionSynchronizationManager.isActualTransactionActive()
                 ? query::getResultCount
                 : countOnCopy(query);
@@ -114,9 +119,19 @@ public final class QueryTransformer<T> {
         return PageableExecutionUtils.getPage(content, Pageable.ofSize(pageSize).withPage(pageNumber), count);
     }
 
-    // Reads the query string and the bound parameters at once, because the query is closed after the content call. The count query is created only when the count is needed. It runs on its own EntityManager, which is closed after the count: before Spring Framework 7.0.11, the shared EntityManager of Spring does not close the EntityManager of a query after getResultCount(), and the connection then stays open. Hibernate derives the count query from the parsed query, so subqueries, aliases and the order by do not matter, and it counts the groups of a "group by" and the rows of a "select distinct". Each named or positional binding is copied with its bind type and its temporal precision. For this, the code uses types of Hibernate that are @Incubating: QueryImplementor, QueryParameterBindings and QueryParameterBinding. SqmQuery is SPI, and the SQM statement and SqmQuerySource belong to the incubating package org.hibernate.query.sqm. The code only reads the source from the SQM statement. It uses no class from a .internal package.
+    // Reads the query string and the bound parameters at once, because the query is closed after the content call. The
+    // count query is created only when the count is needed. It runs on its own EntityManager, which is closed after the
+    // count: before Spring Framework 7.0.11, the shared EntityManager of Spring does not close the EntityManager of a
+    // query after getResultCount(), and the connection then stays open. Hibernate derives the count query from the
+    // parsed query, so subqueries, aliases and the order by do not matter, and it counts the groups of a "group by"
+    // and the rows of a "select distinct". Each named or positional binding is copied with its bind type and its
+    // temporal precision. For this, the code uses types of Hibernate that are @Incubating: QueryImplementor,
+    // QueryParameterBindings and QueryParameterBinding. SqmQuery is SPI, and the SQM statement and SqmQuerySource
+    // belong to the incubating package org.hibernate.query.sqm. The code only reads the source from the SQM statement.
+    // It uses no class from a .internal package.
     private LongSupplier countOnCopy(Query<?> query) {
-        // Only an HQL query has a query string that can create a second query. For a criteria query, getQueryString() returns a placeholder that is not a contract, so the source of the parsed statement decides.
+        // Only an HQL query has a query string that can create a second query. For a criteria query, getQueryString()
+        // returns a placeholder that is not a contract, so the source of the parsed statement decides.
         if (query.unwrap(SqmQuery.class).getSqmStatement().getQuerySource() != SqmQuerySource.HQL) {
             throw new IllegalStateException(
                     "A criteria query can be paged in a transaction only. Add a transaction or use an HQL query."
