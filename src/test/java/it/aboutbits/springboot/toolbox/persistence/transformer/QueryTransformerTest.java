@@ -494,6 +494,32 @@ class QueryTransformerTest {
             );
         }
 
+        @Test
+        void givenQueryWithHavingOnFullPage_shouldCountTheGroupsThatMatch() {
+            createTestModel("A");
+            createTestModel("A");
+            createTestModel("B");
+            createTestModel("B");
+            createTestModel("C");
+            createTestModel("C");
+            createTestModel("D");
+
+            var query = entityManager.createQuery(
+                    "select count(q.id), q.name from QueryTransformerTestModel q group by q.name having count(q.id) >= :minCount order by q.name"
+            ).setParameter("minCount", 2L);
+
+            var result = QueryTransformer
+                    .of(entityManager, TestModelCount.class)
+                    .withQuery(query)
+                    .asPage(0, 2);
+
+            assertThat(result.getTotalElements()).isEqualTo(3);
+            assertThat(result.getContent()).containsExactly(
+                    new TestModelCount(2, "A"),
+                    new TestModelCount(2, "B")
+            );
+        }
+
         // Outside a transaction, the count query is a copy, and the copy must keep the explicit type of the parameter.
         @Test
         void givenQueryWithExplicitlyTypedParameter_shouldCountWithTheType() {

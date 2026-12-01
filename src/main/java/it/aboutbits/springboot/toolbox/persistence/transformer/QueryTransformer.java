@@ -54,8 +54,6 @@ public final class QueryTransformer<T> {
         return asPage(pageable.getPageNumber(), pageable.getPageSize());
     }
 
-    /// Outside a transaction, the count query runs on a new `EntityManager` from the factory of the `EntityManager`
-    /// given to [#of(EntityManager, Class)], so it must be the `EntityManager` that created the query.
     public Page<T> asPage(int pageNumber, int pageSize) {
         return isNative ? asPageNativeQuery(pageNumber, pageSize) : asPageQuery(pageNumber, pageSize);
     }
@@ -111,7 +109,7 @@ public final class QueryTransformer<T> {
         // query.
         LongSupplier count = TransactionSynchronizationManager.isActualTransactionActive()
                 ? query::getResultCount
-                : countOnCopy(query);
+                : copyCountQueryIfNeeded(query);
 
         var content = asList(pageNumber, pageSize);
 
@@ -129,7 +127,7 @@ public final class QueryTransformer<T> {
     // QueryParameterBindings and QueryParameterBinding. SqmQuery is SPI, and the SQM statement and SqmQuerySource
     // belong to the incubating package org.hibernate.query.sqm. The code only reads the source from the SQM statement.
     // It uses no class from a .internal package.
-    private LongSupplier countOnCopy(Query<?> query) {
+    private LongSupplier copyCountQueryIfNeeded(Query<?> query) {
         // Only an HQL query has a query string that can create a second query. For a criteria query, getQueryString()
         // returns a placeholder that is not a contract, so the source of the parsed statement decides.
         if (query.unwrap(SqmQuery.class).getSqmStatement().getQuerySource() != SqmQuerySource.HQL) {
@@ -193,6 +191,8 @@ public final class QueryTransformer<T> {
         return (long) countQueryResults.getFirst();
     }
 
+    // TemporalType is deprecated, but we must make sure to handle it correctly, if still used
+    @SuppressWarnings("deprecation")
     private record Binding(
             @Nullable String name,
             @Nullable Integer position,
@@ -219,8 +219,9 @@ public final class QueryTransformer<T> {
             );
         }
 
-        // The setters with a TemporalType are deprecated in Hibernate. They are used only for a parameter that was bound with an explicit temporal precision.
-        @SuppressWarnings({"deprecation", "unchecked", "rawtypes"})
+        // The setters with a TemporalType are deprecated in Hibernate. They are used only for a parameter that was
+        // bound with an explicit temporal precision.
+        @SuppressWarnings({"unchecked", "rawtypes"})
         private void copyTo(QueryParameterBinding<?> target) {
             if (multiValued) {
                 var boundValues = values == null ? List.of() : values;
