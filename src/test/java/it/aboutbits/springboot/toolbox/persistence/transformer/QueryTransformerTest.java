@@ -13,6 +13,8 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.orm.jpa.EntityManagerHolder;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
@@ -119,7 +121,9 @@ class QueryTransformerTest {
             assertThat(result.get().someText()).isEqualTo("xxx");
             assertThat(result.get().testModel().getName()).isEqualTo(testModel.getName());
             assertThat(result.get().testModel().getEmail()).isEqualTo(testModel.getEmail());
-            assertThat(result.get().testModel().getScaledBigDecimalValue()).isEqualByComparingTo(testModel.getScaledBigDecimalValue());
+            assertThat(result.get()
+                               .testModel()
+                               .getScaledBigDecimalValue()).isEqualByComparingTo(testModel.getScaledBigDecimalValue());
         }
 
         @Test
@@ -592,7 +596,80 @@ class QueryTransformerTest {
             assertThat(result.getContent()).containsExactly(new TestModelNameOnly("C"));
         }
 
-        // A criteria query has no query string, so the count query cannot be created a second time.
+        // The query is created before the transaction, so Spring closes its session after the content call, and the
+        // count runs on a copy. The copy must see the row of the transaction that is not committed.
+        @Test
+        void givenQueryCreatedOutsideAndPagedInsideTransaction_shouldCountOnACopyInTheTransaction() {
+            createTestModel("A");
+            createTestModel("B");
+
+            var query = entityManager.createQuery(
+                    "select q.name from QueryTransformerTestModel q where q.name <> :name order by q.name"
+            ).setParameter("name", "X");
+
+            var result = transactionTemplate.execute(status -> {
+                createTestModel("C");
+                status.setRollbackOnly();
+
+                return QueryTransformer
+                        .of(entityManager, TestModelNameOnly.class)
+                        .withQuery(query)
+                        .asPage(0, 2);
+            });
+
+            assertThat(result).isNotNull();
+            assertThat(result.getTotalElements()).isEqualTo(3);
+            assertThat(result.getContent()).containsExactly(
+                    new TestModelNameOnly("A"),
+                    new TestModelNameOnly("B")
+            );
+        }
+
+        // Open EntityManager in View binds an EntityManager to the thread without a transaction. The session of the
+        // query then stays open, so the count runs on the same query. A criteria query shows this, because it cannot be
+        // counted on a copy.
+        @Test
+        void givenCriteriaQueryWithBoundEntityManager_shouldCountOnTheSameQuery() {
+            createTestModel("A");
+            createTestModel("C");
+
+            var entityManagerFactory = entityManager.getEntityManagerFactory();
+            var boundEntityManager = entityManagerFactory.createEntityManager();
+            try (boundEntityManager) {
+                TransactionSynchronizationManager.bindResource(
+                        entityManagerFactory,
+                        new EntityManagerHolder(boundEntityManager)
+                );
+                var result = QueryTransformer
+                        .of(entityManager, TestModelNameOnly.class)
+                        .withQuery(distinctNamesCriteriaQuery("B", "D"))
+                        .asPage(0, 1);
+
+                assertThat(result.getTotalElements()).isEqualTo(2);
+                assertThat(result.getContent()).containsExactly(new TestModelNameOnly("A"));
+            } finally {
+                TransactionSynchronizationManager.unbindResource(entityManagerFactory);
+            }
+        }
+
+        @Test
+        void givenCriteriaQueryOfApplicationManagedEntityManager_shouldCountOnTheSameQuery() {
+            createTestModel("A");
+            createTestModel("C");
+
+            try (var ownEntityManager = entityManager.getEntityManagerFactory().createEntityManager()) {
+                var result = QueryTransformer
+                        .of(ownEntityManager, TestModelNameOnly.class)
+                        .withQuery(distinctNamesCriteriaQuery(ownEntityManager, "B", "D"))
+                        .asPage(0, 1);
+
+                assertThat(result.getTotalElements()).isEqualTo(2);
+                assertThat(result.getContent()).containsExactly(new TestModelNameOnly("A"));
+            }
+        }
+
+        // Only an HQL query has a query string that can create a second query, so a criteria query fails when Spring
+        // closes its session after the content call.
         @Test
         void givenCriteriaQueryOutsideTransaction_shouldFail() {
             createTestModel("A");
@@ -715,6 +792,14 @@ class QueryTransformerTest {
     }
 
     private Query distinctNamesCriteriaQuery(String excludedByParameter, String excludedByValue) {
+        return distinctNamesCriteriaQuery(entityManager, excludedByParameter, excludedByValue);
+    }
+
+    private static Query distinctNamesCriteriaQuery(
+            EntityManager entityManager,
+            String excludedByParameter,
+            String excludedByValue
+    ) {
         var criteriaBuilder = entityManager.getCriteriaBuilder();
         var criteriaQuery = criteriaBuilder.createQuery(String.class);
         var root = criteriaQuery.from(QueryTransformerTestModel.class);

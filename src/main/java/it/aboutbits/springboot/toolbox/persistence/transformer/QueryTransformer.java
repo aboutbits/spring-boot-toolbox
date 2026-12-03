@@ -50,10 +50,18 @@ public final class QueryTransformer<T> {
         return this;
     }
 
+    /// The count runs on the given query when its session is still open after the content is read. This is the case
+    /// when the query was created in the current transaction, with an `EntityManager` bound to the thread, or with an
+    /// application-managed `EntityManager`. In all other cases, the count runs on a second query that is created from
+    /// the query string of an HQL query, so this method throws an [IllegalStateException] for a criteria query.
     public Page<T> asPage(Pageable pageable) {
         return asPage(pageable.getPageNumber(), pageable.getPageSize());
     }
 
+    /// The count runs on the given query when its session is still open after the content is read. This is the case
+    /// when the query was created in the current transaction, with an `EntityManager` bound to the thread, or with an
+    /// application-managed `EntityManager`. In all other cases, the count runs on a second query that is created from
+    /// the query string of an HQL query, so this method throws an [IllegalStateException] for a criteria query.
     public Page<T> asPage(int pageNumber, int pageSize) {
         return isNative ? asPageNativeQuery(pageNumber, pageSize) : asPageQuery(pageNumber, pageSize);
     }
@@ -103,37 +111,51 @@ public final class QueryTransformer<T> {
             throw new IllegalStateException("Query not set!");
         }
 
-        // Outside a transaction, the shared EntityManager of Spring closes the EntityManager of a query after its first
-        // terminating call, so one query cannot give the content and the count. Spring Data JPA has the same rule for a
-        // paged repository query: inside a transaction it counts on the same query, outside it counts on a second
-        // query.
-        LongSupplier count = TransactionSynchronizationManager.isActualTransactionActive()
-                ? query::getResultCount
-                : copyCountQueryIfNeeded(query);
+        var countOnCopy = copyCountQueryIfNeeded(query);
 
         var content = asList(pageNumber, pageSize);
 
         // The count runs only when the content does not show the total already.
-        return PageableExecutionUtils.getPage(content, Pageable.ofSize(pageSize).withPage(pageNumber), count);
+        return PageableExecutionUtils.getPage(
+                content,
+                Pageable.ofSize(pageSize).withPage(pageNumber),
+                () -> count(query, countOnCopy)
+        );
     }
 
-    // Reads the query string and the bound parameters at once, because the query is closed after the content call. The
-    // count query is created only when the count is needed. It runs on its own EntityManager, which is closed after the
-    // count: before Spring Framework 7.0.11, the shared EntityManager of Spring does not close the EntityManager of a
-    // query after getResultCount(), and the connection then stays open. Hibernate derives the count query from the
-    // parsed query, so subqueries, aliases and the order by do not matter, and it counts the groups of a "group by"
-    // and the rows of a "select distinct". Each named or positional binding is copied with its bind type and its
-    // temporal precision. For this, the code uses types of Hibernate that are @Incubating: QueryImplementor,
+    // The shared EntityManager of Spring closes the EntityManager of a query after its first terminating call, when no
+    // EntityManager of the thread owns the query. Then one query cannot give the content and the count. The session of
+    // the query shows this after the content call. It stays open for a query that was created in the current
+    // transaction, with Open EntityManager in View, or with an application-managed EntityManager. Then the count runs
+    // on the same query, so it takes no second connection and keeps the filters of the session. An active transaction
+    // or a bound EntityManager does not show it: a query that was created before the transaction is still closed.
+    private static long count(Query<?> query, @Nullable LongSupplier countOnCopy) {
+        if (query.getSession().isOpen()) {
+            return query.getResultCount();
+        }
+        if (countOnCopy == null) {
+            throw new IllegalStateException(
+                    """
+                    The session of the criteria query is closed after the content call, so the count cannot run. \
+                    Create the query in the transaction that pages it, or use an HQL query."""
+            );
+        }
+        return countOnCopy.getAsLong();
+    }
+
+    // Reads the query string and the bound parameters at once, because the query can be closed after the content call.
+    // The count query is created only when the count is needed. Hibernate derives the count query from the parsed
+    // query, so subqueries, aliases and the order by do not matter, and it counts the groups of a "group by" and the
+    // rows of a "select distinct". Each named or positional binding is copied with its bind type and its temporal
+    // precision. For this, the code uses types of Hibernate that are @Incubating: QueryImplementor,
     // QueryParameterBindings and QueryParameterBinding. SqmQuery is SPI, and the SQM statement and SqmQuerySource
     // belong to the incubating package org.hibernate.query.sqm. The code only reads the source from the SQM statement.
     // It uses no class from a .internal package.
-    private LongSupplier copyCountQueryIfNeeded(Query<?> query) {
+    private @Nullable LongSupplier copyCountQueryIfNeeded(Query<?> query) {
         // Only an HQL query has a query string that can create a second query. For a criteria query, getQueryString()
         // returns a placeholder that is not a contract, so the source of the parsed statement decides.
         if (query.unwrap(SqmQuery.class).getSqmStatement().getQuerySource() != SqmQuerySource.HQL) {
-            throw new IllegalStateException(
-                    "A criteria query can be paged in a transaction only. Add a transaction or use an HQL query."
-            );
+            return null;
         }
         var queryString = query.getQueryString();
 
@@ -146,19 +168,34 @@ public final class QueryTransformer<T> {
         });
 
         return () -> {
-            try (var countEntityManager = entityManager.getEntityManagerFactory().createEntityManager()) {
-                var countQuery = countEntityManager.createQuery(queryString).unwrap(QueryImplementor.class);
-                var countBindings = countQuery.getParameterBindings();
-                for (var binding : bindings) {
-                    if (binding.name() != null) {
-                        binding.copyTo(countBindings.getBinding(binding.name()));
-                    } else if (binding.position() != null) {
-                        binding.copyTo(countBindings.getBinding(binding.position()));
-                    }
-                }
-                return countQuery.getResultCount();
+            var entityManagerFactory = entityManager.getEntityManagerFactory();
+
+            // With an EntityManager bound to the thread, the shared EntityManager uses it, so the count sees the
+            // changes of the transaction that are not committed, and nothing must be closed.
+            if (TransactionSynchronizationManager.hasResource(entityManagerFactory)) {
+                return countOnCopy(entityManager, queryString, bindings);
+            }
+
+            // Without one, the count runs on its own EntityManager, which is closed after the count: before Spring
+            // Framework 7.0.11, the shared EntityManager of Spring does not close the EntityManager of a query after
+            // getResultCount(), and the connection then stays open.
+            try (var countEntityManager = entityManagerFactory.createEntityManager()) {
+                return countOnCopy(countEntityManager, queryString, bindings);
             }
         };
+    }
+
+    private static long countOnCopy(EntityManager countEntityManager, String queryString, List<Binding> bindings) {
+        var countQuery = countEntityManager.createQuery(queryString).unwrap(QueryImplementor.class);
+        var countBindings = countQuery.getParameterBindings();
+        for (var binding : bindings) {
+            if (binding.name() != null) {
+                binding.copyTo(countBindings.getBinding(binding.name()));
+            } else if (binding.position() != null) {
+                binding.copyTo(countBindings.getBinding(binding.position()));
+            }
+        }
+        return countQuery.getResultCount();
     }
 
     private Page<T> asPageNativeQuery(int pageNumber, int pageSize) {
