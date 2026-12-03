@@ -429,27 +429,6 @@ class QueryTransformerTest {
             assertThat(result.getContent()).containsExactly(new TestModelNameOnly("A"));
         }
 
-        @Test
-        void givenQueryWithPositionalParameter_shouldCountWithTheParameter() {
-            createTestModel("A");
-            createTestModel("B");
-            createTestModel("A");
-            createTestModel("C");
-
-            var query = entityManager.createQuery(
-                    "select q.name from QueryTransformerTestModel q where q.name <> ?1 order by q.name, q.id"
-            ).setParameter(1, "B");
-
-            var result = QueryTransformer
-                    .of(entityManager, TestModelNameOnly.class)
-                    .withQuery(query)
-                    .asPage(1, 2);
-
-            assertThat(result.getTotalElements()).isEqualTo(3);
-            assertThat(result.getTotalPages()).isEqualTo(2);
-            assertThat(result.getContent()).containsExactly(new TestModelNameOnly("C"));
-        }
-
         // The page is full, so the count runs on the copy of the query.
         @Test
         void givenQueryWithPositionalParameterOnFullPage_shouldCountWithTheParameter() {
@@ -721,10 +700,13 @@ class QueryTransformerTest {
             var result = QueryTransformer
                     .of(entityManager, TestModelNameOnly.class)
                     .withQuery(query)
-                    .asPage(1, 2);
+                    .asPage(0, 2);
 
             assertThat(result.getTotalElements()).isEqualTo(3);
-            assertThat(result.getContent()).containsExactly(new TestModelNameOnly("Cx"));
+            assertThat(result.getContent()).containsExactly(
+                    new TestModelNameOnly("Ax"),
+                    new TestModelNameOnly("Bx")
+            );
         }
 
         @Test

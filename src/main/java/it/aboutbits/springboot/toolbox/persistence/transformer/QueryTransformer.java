@@ -186,6 +186,8 @@ public final class QueryTransformer<T> {
     }
 
     private static long countOnCopy(EntityManager countEntityManager, String queryString, List<Binding> bindings) {
+        // The copy has no result type. So a query without a "from" clause, which gets its entity from the result type,
+        // fails here. This is not supported.
         var countQuery = countEntityManager.createQuery(queryString).unwrap(QueryImplementor.class);
         var countBindings = countQuery.getParameterBindings();
         for (var binding : bindings) {
