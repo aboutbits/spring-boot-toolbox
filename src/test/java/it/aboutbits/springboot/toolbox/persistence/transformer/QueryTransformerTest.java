@@ -6,22 +6,21 @@ import it.aboutbits.springboot.toolbox.persistence.transformer.impl.jpa.QueryTra
 import it.aboutbits.springboot.toolbox.type.ScaledBigDecimal;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.EntityNotFoundException;
+import jakarta.persistence.Query;
 import jakarta.persistence.TemporalType;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.data.domain.Page;
+import org.springframework.orm.jpa.EntityManagerHolder;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Date;
 import java.util.List;
-import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
@@ -122,7 +121,9 @@ class QueryTransformerTest {
             assertThat(result.get().someText()).isEqualTo("xxx");
             assertThat(result.get().testModel().getName()).isEqualTo(testModel.getName());
             assertThat(result.get().testModel().getEmail()).isEqualTo(testModel.getEmail());
-            assertThat(result.get().testModel().getScaledBigDecimalValue()).isEqualByComparingTo(testModel.getScaledBigDecimalValue());
+            assertThat(result.get()
+                               .testModel()
+                               .getScaledBigDecimalValue()).isEqualByComparingTo(testModel.getScaledBigDecimalValue());
         }
 
         @Test
@@ -428,8 +429,9 @@ class QueryTransformerTest {
             assertThat(result.getContent()).containsExactly(new TestModelNameOnly("A"));
         }
 
+        // The page is full, so the count runs on the copy of the query.
         @Test
-        void givenQueryWithPositionalParameter_shouldCountWithTheParameter() {
+        void givenQueryWithPositionalParameterOnFullPage_shouldCountWithTheParameter() {
             createTestModel("A");
             createTestModel("B");
             createTestModel("A");
@@ -442,11 +444,13 @@ class QueryTransformerTest {
             var result = QueryTransformer
                     .of(entityManager, TestModelNameOnly.class)
                     .withQuery(query)
-                    .asPage(1, 2);
+                    .asPage(0, 2);
 
             assertThat(result.getTotalElements()).isEqualTo(3);
-            assertThat(result.getTotalPages()).isEqualTo(2);
-            assertThat(result.getContent()).containsExactly(new TestModelNameOnly("C"));
+            assertThat(result.getContent()).containsExactly(
+                    new TestModelNameOnly("A"),
+                    new TestModelNameOnly("A")
+            );
         }
 
         @Test
@@ -474,6 +478,33 @@ class QueryTransformerTest {
         }
 
         @Test
+        void givenQueryWithHavingOnFullPage_shouldCountTheGroupsThatMatch() {
+            createTestModel("A");
+            createTestModel("A");
+            createTestModel("B");
+            createTestModel("B");
+            createTestModel("C");
+            createTestModel("C");
+            createTestModel("D");
+
+            var query = entityManager.createQuery(
+                    "select count(q.id), q.name from QueryTransformerTestModel q group by q.name having count(q.id) >= :minCount order by q.name"
+            ).setParameter("minCount", 2L);
+
+            var result = QueryTransformer
+                    .of(entityManager, TestModelCount.class)
+                    .withQuery(query)
+                    .asPage(0, 2);
+
+            assertThat(result.getTotalElements()).isEqualTo(3);
+            assertThat(result.getContent()).containsExactly(
+                    new TestModelCount(2, "A"),
+                    new TestModelCount(2, "B")
+            );
+        }
+
+        // Outside a transaction, the count query is a copy, and the copy must keep the explicit type of the parameter.
+        @Test
         void givenQueryWithExplicitlyTypedParameter_shouldCountWithTheType() {
             createTestModel("A");
             createTestModel("B");
@@ -481,6 +512,7 @@ class QueryTransformerTest {
 
             // With TemporalType.DATE, the parameter is the date 2026-01-01, which equals the timestamp at midnight. Without the type, it is the timestamp 2026-01-01 15:30, and no row matches.
             var day = Date.from(LocalDateTime.of(2026, 1, 1, 15, 30).atZone(ZoneId.systemDefault()).toInstant());
+
             var query = entityManager.createQuery(
                     "select q.name from QueryTransformerTestModel q where :day = {ts '2026-01-01 00:00:00'} order by q.name"
             ).setParameter("day", day, TemporalType.DATE);
@@ -498,121 +530,137 @@ class QueryTransformerTest {
         }
 
         @Test
-        void givenCriteriaQuery_shouldCountWithTheParameters() {
+        void givenQueryWithExplicitlyTypedParameterInsideTransaction_shouldCountWithTheType() {
+            createTestModel("A");
+            createTestModel("B");
+            createTestModel("C");
+
+            // With TemporalType.DATE, the parameter is the date 2026-01-01, which equals the timestamp at midnight. Without the type, it is the timestamp 2026-01-01 15:30, and no row matches.
+            var day = Date.from(LocalDateTime.of(2026, 1, 1, 15, 30).atZone(ZoneId.systemDefault()).toInstant());
+
+            var result = transactionTemplate.execute(_ -> {
+                var query = entityManager.createQuery(
+                        "select q.name from QueryTransformerTestModel q where :day = {ts '2026-01-01 00:00:00'} order by q.name"
+                ).setParameter("day", day, TemporalType.DATE);
+
+                return QueryTransformer
+                        .of(entityManager, TestModelNameOnly.class)
+                        .withQuery(query)
+                        .asPage(0, 2);
+            });
+
+            assertThat(result).isNotNull();
+            assertThat(result.getTotalElements()).isEqualTo(3);
+            assertThat(result.getContent()).containsExactly(
+                    new TestModelNameOnly("A"),
+                    new TestModelNameOnly("B")
+            );
+        }
+
+        @Test
+        void givenCriteriaQueryInsideTransaction_shouldCountWithTheParameters() {
             createTestModel("A");
             createTestModel("B");
             createTestModel("A");
             createTestModel("C");
             createTestModel("D");
 
-            var criteriaBuilder = entityManager.getCriteriaBuilder();
-            var criteriaQuery = criteriaBuilder.createQuery(String.class);
-            var root = criteriaQuery.from(QueryTransformerTestModel.class);
-            var excludedName = criteriaBuilder.parameter(String.class);
-            criteriaQuery
-                    .select(root.get("name"))
-                    .distinct(true)
-                    .where(
-                            criteriaBuilder.notEqual(root.get("name"), excludedName),
-                            criteriaBuilder.notEqual(root.get("name"), "D")
-                    )
-                    .orderBy(criteriaBuilder.asc(root.get("name")));
-            var query = entityManager.createQuery(criteriaQuery).setParameter(excludedName, "B");
-
-            var result = QueryTransformer
+            var result = transactionTemplate.execute(_ -> QueryTransformer
                     .of(entityManager, TestModelNameOnly.class)
-                    .withQuery(query)
-                    .asPage(1, 1);
+                    .withQuery(distinctNamesCriteriaQuery("B", "D"))
+                    .asPage(1, 1));
 
+            assertThat(result).isNotNull();
             assertThat(result.getTotalElements()).isEqualTo(2);
             assertThat(result.getContent()).containsExactly(new TestModelNameOnly("C"));
         }
 
-        // The count query drops the select list of a query without "distinct", so the unnamed parameters of the select list are not in it. The bindings must still go to the right parameters.
-        @ParameterizedTest
-        @ValueSource(booleans = {false, true})
-        void givenCriteriaQueryWithValuesInSelectAndWhere_shouldCountWithTheRightValues(boolean distinct) {
-            createTestModel("A", null, ScaledBigDecimal.ZERO);
-            createTestModel("A", null, ScaledBigDecimal.ZERO);
-            createTestModel("A", "a@aboutbits.it", ScaledBigDecimal.ZERO);
-            createTestModel("B", null, ScaledBigDecimal.ZERO);
-            createTestModel("C", null, ScaledBigDecimal.ZERO);
+        // The query is created before the transaction, so Spring closes its session after the content call, and the
+        // count runs on a copy. The copy must see the row of the transaction that is not committed.
+        @Test
+        void givenQueryCreatedOutsideAndPagedInsideTransaction_shouldCountOnACopyInTheTransaction() {
+            createTestModel("A");
+            createTestModel("B");
 
-            var criteriaBuilder = entityManager.getCriteriaBuilder();
-            var criteriaQuery = criteriaBuilder.createTupleQuery();
-            var root = criteriaQuery.from(QueryTransformerTestModel.class);
-            var name = root.<String>get("name");
-            var kind = criteriaBuilder.<String>selectCase()
-                    .when(criteriaBuilder.isNull(root.get("email")), "none")
-                    .otherwise("some");
-            criteriaQuery
-                    .multiselect(name, kind)
-                    .distinct(distinct)
-                    .where(criteriaBuilder.notEqual(name, "C"))
-                    .orderBy(criteriaBuilder.asc(name), criteriaBuilder.asc(kind));
+            var query = entityManager.createQuery(
+                    "select q.name from QueryTransformerTestModel q where q.name <> :name order by q.name"
+            ).setParameter("name", "X");
 
-            var result = QueryTransformer
-                    .of(entityManager, TestModelNameWithKind.class)
-                    .withQuery(entityManager.createQuery(criteriaQuery))
-                    .asPage(0, 2);
+            var result = transactionTemplate.execute(status -> {
+                createTestModel("C");
+                status.setRollbackOnly();
 
-            if (distinct) {
-                assertThat(result.getTotalElements()).isEqualTo(3);
-                assertThat(result.getContent()).containsExactly(
-                        new TestModelNameWithKind("A", "none"),
-                        new TestModelNameWithKind("A", "some")
+                return QueryTransformer
+                        .of(entityManager, TestModelNameOnly.class)
+                        .withQuery(query)
+                        .asPage(0, 2);
+            });
+
+            assertThat(result).isNotNull();
+            assertThat(result.getTotalElements()).isEqualTo(3);
+            assertThat(result.getContent()).containsExactly(
+                    new TestModelNameOnly("A"),
+                    new TestModelNameOnly("B")
+            );
+        }
+
+        // Open EntityManager in View binds an EntityManager to the thread without a transaction. The session of the
+        // query then stays open, so the count runs on the same query. A criteria query shows this, because it cannot be
+        // counted on a copy.
+        @Test
+        void givenCriteriaQueryWithBoundEntityManager_shouldCountOnTheSameQuery() {
+            createTestModel("A");
+            createTestModel("C");
+
+            var entityManagerFactory = entityManager.getEntityManagerFactory();
+            var boundEntityManager = entityManagerFactory.createEntityManager();
+            try (boundEntityManager) {
+                TransactionSynchronizationManager.bindResource(
+                        entityManagerFactory,
+                        new EntityManagerHolder(boundEntityManager)
                 );
-            } else {
-                assertThat(result.getTotalElements()).isEqualTo(4);
-                assertThat(result.getContent()).containsExactly(
-                        new TestModelNameWithKind("A", "none"),
-                        new TestModelNameWithKind("A", "none")
-                );
+                var result = QueryTransformer
+                        .of(entityManager, TestModelNameOnly.class)
+                        .withQuery(distinctNamesCriteriaQuery("B", "D"))
+                        .asPage(0, 1);
+
+                assertThat(result.getTotalElements()).isEqualTo(2);
+                assertThat(result.getContent()).containsExactly(new TestModelNameOnly("A"));
+            } finally {
+                TransactionSynchronizationManager.unbindResource(entityManagerFactory);
             }
         }
 
-        // The count query drops the select list of a query without "distinct", so the unnamed parameters of the select list are not in it. The bindings must still go to the right parameters.
-        @ParameterizedTest
-        @ValueSource(booleans = {false, true})
-        void givenCriteriaQueryWithParametersInSelectAndWhere_shouldCountWithTheRightValues(boolean distinct) {
+        @Test
+        void givenCriteriaQueryOfApplicationManagedEntityManager_shouldCountOnTheSameQuery() {
             createTestModel("A");
-            createTestModel("A");
-            createTestModel("B");
             createTestModel("C");
 
-            var criteriaBuilder = entityManager.getCriteriaBuilder();
-            var criteriaQuery = criteriaBuilder.createTupleQuery();
-            var root = criteriaQuery.from(QueryTransformerTestModel.class);
-            var name = root.<String>get("name");
-            var suffix = criteriaBuilder.parameter(String.class);
-            var excludedName = criteriaBuilder.parameter(String.class);
-            criteriaQuery
-                    .multiselect(name, criteriaBuilder.concat(name, suffix), criteriaBuilder.concat(name, "!"))
-                    .distinct(distinct)
-                    .where(criteriaBuilder.notEqual(name, excludedName))
-                    .orderBy(criteriaBuilder.asc(name));
-            var query = entityManager.createQuery(criteriaQuery)
-                    .setParameter(suffix, "x")
-                    .setParameter(excludedName, "C");
+            try (var ownEntityManager = entityManager.getEntityManagerFactory().createEntityManager()) {
+                var result = QueryTransformer
+                        .of(ownEntityManager, TestModelNameOnly.class)
+                        .withQuery(distinctNamesCriteriaQuery(ownEntityManager, "B", "D"))
+                        .asPage(0, 1);
 
-            var result = QueryTransformer
-                    .of(entityManager, TestModelNameWithSuffixes.class)
-                    .withQuery(query)
-                    .asPage(0, 2);
-
-            if (distinct) {
                 assertThat(result.getTotalElements()).isEqualTo(2);
-                assertThat(result.getContent()).containsExactly(
-                        new TestModelNameWithSuffixes("A", "Ax", "A!"),
-                        new TestModelNameWithSuffixes("B", "Bx", "B!")
-                );
-            } else {
-                assertThat(result.getTotalElements()).isEqualTo(3);
-                assertThat(result.getContent()).containsExactly(
-                        new TestModelNameWithSuffixes("A", "Ax", "A!"),
-                        new TestModelNameWithSuffixes("A", "Ax", "A!")
-                );
+                assertThat(result.getContent()).containsExactly(new TestModelNameOnly("A"));
             }
+        }
+
+        // Only an HQL query has a query string that can create a second query, so a criteria query fails when Spring
+        // closes its session after the content call.
+        @Test
+        void givenCriteriaQueryOutsideTransaction_shouldFail() {
+            createTestModel("A");
+            createTestModel("C");
+
+            var transformer = QueryTransformer
+                    .of(entityManager, TestModelNameOnly.class)
+                    .withQuery(distinctNamesCriteriaQuery("B", "D"));
+
+            assertThatIllegalStateException()
+                    .isThrownBy(() -> transformer.asPage(0, 1))
+                    .withMessageContaining("criteria query");
         }
 
         // For a "group by", the count query drops the order by, so the parameter is not in it.
@@ -652,46 +700,13 @@ class QueryTransformerTest {
             var result = QueryTransformer
                     .of(entityManager, TestModelNameOnly.class)
                     .withQuery(query)
-                    .asPage(1, 2);
+                    .asPage(0, 2);
 
             assertThat(result.getTotalElements()).isEqualTo(3);
-            assertThat(result.getContent()).containsExactly(new TestModelNameOnly("Cx"));
-        }
-
-        // The count query binds an unnamed criteria parameter from its value. With TemporalType.DATE, the parameter is the date 2026-01-01, which equals the timestamp at midnight. Without the precision, it is the timestamp 2026-01-01 15:30, and no row matches. The page size is 1, so PageImpl cannot raise a wrong total to the size of the content.
-        @ParameterizedTest
-        @ValueSource(booleans = {false, true})
-        void givenCriteriaQueryWithUnnamedTemporalParameter_shouldCountWithThePrecision(boolean insideTransaction) {
-            createTestModel("A");
-            createTestModel("B");
-            createTestModel("C");
-
-            var day = Date.from(LocalDateTime.of(2026, 1, 1, 15, 30).atZone(ZoneId.systemDefault()).toInstant());
-            Supplier<Page<TestModelNameOnly>> pageSupplier = () -> {
-                var criteriaBuilder = entityManager.getCriteriaBuilder();
-                var criteriaQuery = criteriaBuilder.createQuery(String.class);
-                var root = criteriaQuery.from(QueryTransformerTestModel.class);
-                var dayParameter = criteriaBuilder.parameter(Date.class);
-                criteriaQuery
-                        .select(root.get("name"))
-                        .where(criteriaBuilder.equal(
-                                dayParameter,
-                                criteriaBuilder.literal(LocalDateTime.of(2026, 1, 1, 0, 0))
-                        ))
-                        .orderBy(criteriaBuilder.asc(root.get("name")));
-                var query = entityManager.createQuery(criteriaQuery).setParameter(dayParameter, day, TemporalType.DATE);
-
-                return QueryTransformer
-                        .of(entityManager, TestModelNameOnly.class)
-                        .withQuery(query)
-                        .asPage(0, 1);
-            };
-
-            var result = insideTransaction ? transactionTemplate.execute(_ -> pageSupplier.get()) : pageSupplier.get();
-
-            assertThat(result).isNotNull();
-            assertThat(result.getTotalElements()).isEqualTo(3);
-            assertThat(result.getContent()).containsExactly(new TestModelNameOnly("A"));
+            assertThat(result.getContent()).containsExactly(
+                    new TestModelNameOnly("Ax"),
+                    new TestModelNameOnly("Bx")
+            );
         }
 
         @Test
@@ -720,19 +735,6 @@ class QueryTransformerTest {
     protected record TestModelCount(
             long count,
             String familyName
-    ) {
-    }
-
-    protected record TestModelNameWithKind(
-            String name,
-            String kind
-    ) {
-    }
-
-    protected record TestModelNameWithSuffixes(
-            String name,
-            String withParameter,
-            String withLiteral
     ) {
     }
 
@@ -769,6 +771,31 @@ class QueryTransformerTest {
         item.setEmail(email);
         item.setScaledBigDecimalValue(scaledBigDecimal);
         return repository.save(item);
+    }
+
+    private Query distinctNamesCriteriaQuery(String excludedByParameter, String excludedByValue) {
+        return distinctNamesCriteriaQuery(entityManager, excludedByParameter, excludedByValue);
+    }
+
+    private static Query distinctNamesCriteriaQuery(
+            EntityManager entityManager,
+            String excludedByParameter,
+            String excludedByValue
+    ) {
+        var criteriaBuilder = entityManager.getCriteriaBuilder();
+        var criteriaQuery = criteriaBuilder.createQuery(String.class);
+        var root = criteriaQuery.from(QueryTransformerTestModel.class);
+        var excludedName = criteriaBuilder.parameter(String.class);
+        criteriaQuery
+                .select(root.get("name"))
+                .distinct(true)
+                .where(
+                        criteriaBuilder.notEqual(root.get("name"), excludedName),
+                        criteriaBuilder.notEqual(root.get("name"), excludedByValue)
+                )
+                .orderBy(criteriaBuilder.asc(root.get("name")));
+
+        return entityManager.createQuery(criteriaQuery).setParameter(excludedName, excludedByParameter);
     }
 
     private QueryTransformerTestModel createTestModel(String name) {
